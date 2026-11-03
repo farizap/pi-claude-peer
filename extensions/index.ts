@@ -31,6 +31,7 @@ import path from "node:path";
 
 const FLAG = "PI_CLAUDE_PEER";
 const NAME_FLAG = "PI_PEER_NAME";
+const HERDR_BIN = process.env.HERDR_BIN_PATH || "herdr";
 const SESSIONS_DIR = path.join(os.homedir(), ".claude", "sessions");
 const SOCK_DIR = "/tmp/cc-socks";
 const PEER_FEATURES = ["notify_idle", "reply_across_default_dirs", "artifact_yield"];
@@ -54,6 +55,10 @@ interface Bridge {
   server: net.Server;
   sessionId: string;
   name: string;
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 function enabled(): boolean {
@@ -479,30 +484,70 @@ export default function claudePeerExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Spawn a NEW pi process that self-registers as a claude peer. With `prompt`,
-  // runs headless (`pi -p`) — fires the task then exits. A standing (no-prompt)
-  // spawn exits immediately because a detached process has no TTY — interactive
-  // teammates must be launched in a real terminal pane instead.
+  // Spawn a NEW pi session that self-registers as a claude peer. When the
+  // caller runs inside herdr (HERDR_WORKSPACE_ID/HERDR_TAB_ID set), open an
+  // interactive pane — the teammate gets a real TTY, stays alive, and is
+  // steerable via send_peer_message/herdr pane send-keys. Outside herdr we
+  // fall back to the headless `pi --print` spawn (fires then exits).
   pi.registerTool({
     name: "spawn_peer_teammate",
     label: "Spawn Peer Teammate",
     description:
       "Spawn a new pi session that registers itself as a Claude peer (visible to claude's " +
-      "ListAgents, reachable by SendMessage, and sees claude via list_peers). " +
-      "`name` sets its peer name. Requires `prompt` — the task to run headless; the child " +
-      "exits when done. For a standing interactive teammate, launch `PI_CLAUDE_PEER=1 pi` " +
-      "in a real terminal/pane instead (a detached spawn has no TTY and exits at once).",
-    promptSnippet: "Spawn a headless pi peer teammate to run a task.",
+      "ListAgents, reachable by SendMessage, and sees claude via list_peers). `name` sets " +
+      "its peer name. In a herdr session (the usual case) this opens a NEW interactive " +
+      "pane next to the caller and starts `PI_CLAUDE_PEER=1 pi` there with `prompt` — the " +
+      "teammate stays alive and is steerable until dismissed. Outside herdr the same call " +
+      "falls back to a headless `pi --print` run that exits when the task is done.",
+    promptSnippet: "Spawn a pi peer teammate (interactive herdr pane, or headless without herdr).",
     parameters: Type.Object({
       name: Type.String({ description: "Peer name, e.g. 'scout-2'" }),
-      prompt: Type.String({ description: "One-shot task to run headless" }),
+      prompt: Type.String({ description: "Task for the teammate (typed into its prompt box interactively, or run headless without herdr)" }),
       model: Type.Optional(Type.String({ description: "Model id e.g. 'neuralwatt/glm-5.3-flash' or 'claude-bridge/claude-sonnet-5'. Defaults to PI_PEER_MODEL or 'neuralwatt/glm-5.3-flash' — the bare `pi` default (devin swe-2) is currently erroring." })),
+      direction: Type.Optional(Type.Union([Type.Literal("right"), Type.Literal("down")], { description: "Herdr split direction; default 'right'" })),
+      focus: Type.Optional(Type.Boolean({ description: "Focus the new pane (default false — keeps the caller focused)" })),
     }),
-    async execute(_id, params: { name: string; prompt: string; model?: string }) {
+    async execute(_id, params: { name: string; prompt: string; model?: string; direction?: "right" | "down"; focus?: boolean }) {
       if (!enabled()) return { content: [{ type: "text", text: `claude-peer disabled — set ${FLAG}=1` }] };
-      const piBin = process.env.PI_BIN_PATH || "pi"; // resolve `pi` on PATH (argv[1] is bundled cli.js)
-      const args: string[] = ["--print", params.prompt];
       const model = params.model ?? process.env.PI_PEER_MODEL ?? "neuralwatt/glm-5.3-flash";
+      const piBin = process.env.PI_BIN_PATH || "pi"; // resolve `pi` on PATH (argv[1] is bundled cli.js)
+
+      // ── Interactive path: inside herdr, open a pane and drive it ──────────
+      const inHerdr = Boolean(process.env.HERDR_WORKSPACE_ID && process.env.HERDR_TAB_ID);
+      if (inHerdr) {
+        try {
+          const splitArgs = [
+            "pane", "split", "--current",
+            "--direction", params.direction ?? "right",
+            "--cwd", process.cwd(),
+            "--env", `${FLAG}=1`,
+            "--env", `${NAME_FLAG}=${params.name}`,
+            "--env", `PI_PEER_MODEL=${model}`,
+          ];
+          if (!params.focus) splitArgs.push("--no-focus");
+          const out = execSync([HERDR_BIN, ...splitArgs].map(shellQuote).join(" "), { encoding: "utf-8" });
+          const pane = JSON.parse(out)?.pane ?? JSON.parse(out)?.result?.pane;
+          const paneId: string | undefined = pane?.pane_id ?? pane?.id;
+          if (!paneId) throw new Error(`unexpected pane split output: ${out}`);
+
+          // Launch interactive pi with the model flag, then type the prompt.
+          const launch = model ? `${piBin} --model ${shellQuote(model)}` : piBin;
+          execSync(`${HERDR_BIN} pane send-text ${shellQuote(paneId)} ${shellQuote(launch + "\n")}`, { encoding: "utf-8" });
+          // Give the TUI a beat to come up before typing the task.
+          await new Promise((r) => setTimeout(r, 1200));
+          execSync(`${HERDR_BIN} pane send-text ${shellQuote(paneId)} ${shellQuote(params.prompt + "\n")}`, { encoding: "utf-8" });
+
+          return {
+            content: [{ type: "text", text: `Spawned interactive pi teammate '${params.name}' in herdr pane ${paneId} (${model}). PI_CLAUDE_PEER=1 is set; it registers with claude once pi starts, then runs the task. Steer it with send_peer_message or herdr pane send-keys ${paneId}.` }],
+            details: { mode: "herdr-pane", paneId, name: params.name, model },
+          };
+        } catch (e) {
+          return { content: [{ type: "text", text: `herdr pane spawn failed: ${(e as Error).message} — falling back to headless.` }] };
+        }
+      }
+
+      // ── Headless fallback: detached `pi --print` ───────────────────────────
+      const args: string[] = ["--print", params.prompt];
       if (model) args.unshift("--model", model);
       const child = spawn(piBin, args, {
         cwd: process.cwd(),
