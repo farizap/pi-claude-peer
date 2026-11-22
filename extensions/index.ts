@@ -299,10 +299,44 @@ export default function claudePeerExtension(pi: ExtensionAPI) {
     starting = false;
     // Show the teammate's peer name in the footer so you can tell which peer
     // this session is. Status key is stable; clears on shutdown.
-    ctx?.ui?.setStatus?.("claude-peer", `◈ ${name}`);
-    ctx?.ui?.setTitle?.(`${name} · pi`);
+    applyName(ctx, name);
     ctx?.ui?.notify?.(`claude-peer: registered as "${name}" (pid ${pid})`, "info");
     startRosterWidget(ctx);
+  }
+
+  /** Push the current peer name into the footer status + window title. */
+  function applyName(ctx: any, name: string) {
+    ctx?.ui?.setStatus?.("claude-peer", `◈ ${name}`);
+    ctx?.ui?.setTitle?.(`${name} · pi`);
+  }
+
+  /**
+   * Rename this peer: rewrite the session record Claude scans (name, nameSince,
+   * updatedAt) and refresh the footer/title. Peers see the new name on their
+   * next ListAgents read — the session file is their only source of truth.
+   */
+  function renamePeer(newName: string, ctx: any): string {
+    if (!bridge) return "claude-peer bridge not running — nothing to rename.";
+    const trimmed = newName.trim();
+    if (!trimmed) return "Usage: /rename <new-peer-name>";
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(trimmed)) {
+      return `Invalid name '${trimmed}' — use letters, digits, '-' and '_' (must start with a letter or digit).`;
+    }
+    const oldName = bridge.name;
+    const now = Date.now();
+    try {
+      const rec = JSON.parse(fs.readFileSync(bridge.sessionFile, "utf8"));
+      rec.name = trimmed;
+      rec.nameSource = "user";
+      rec.nameSince = now;
+      rec.updatedAt = now;
+      fs.writeFileSync(bridge.sessionFile, JSON.stringify(rec));
+    } catch (e) {
+      return `rename failed — could not update session record: ${(e as Error).message}`;
+    }
+    bridge.name = trimmed;
+    applyName(ctx, trimmed);
+    return `Renamed peer '${oldName}' → '${trimmed}'.`;
   }
 
   // Live teammate roster above the editor — "teammates: name(!!) name2 · pid"
@@ -404,6 +438,21 @@ export default function claudePeerExtension(pi: ExtensionAPI) {
       );
       return { action: "handled" } as any;
     }
+  });
+
+  // /rename <name> — change this session's peer name live: rewrites the
+  // ~/.claude/sessions/<pid>.json record and refreshes the footer + title.
+  pi.registerCommand("rename", {
+    description: "Rename this session's claude-peer name (e.g. /rename scout-2)",
+    handler: async (args: string, ctx: any) => {
+      if (!enabled() || !bridge) {
+        ctx?.ui?.notify?.("claude-peer not active — nothing to rename.", "warning");
+        return;
+      }
+      const result = renamePeer(args ?? "", ctx);
+      const failed = result.startsWith("Usage:") || result.startsWith("Invalid") || result.startsWith("rename failed");
+      ctx?.ui?.notify?.(result, failed ? "error" : "info");
+    },
   });
 
   pi.on("session_start", (_e, ctx) => startBridge(ctx));
